@@ -6,30 +6,39 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <pthread.h>
 
 #define PORT 6667
 #define BACKLOG 10
 #define BUFFER_SIZE 512
 
-enum MessageType {
+enum MessageType
+{
     USER = 1,
     NICK = 2,
     PING = 3,
-    CAP  = 4,
+    CAP = 4,
+    PRIVMSG = 5,
     UNKNOWN = -1,
 };
 
-struct user_data
+struct client_data
 {
-    char* nick;
-    char* user_name;
-    char* display_name;
+    char *nick;
+    char *user_name;
+    char *display_name;
     int user_mode;
 };
 
+struct client
+{
+    int fd;
+    struct client_data data;
+};
 
+void *client_thread(void *arg);
 int parse_message_type(char *message);
-int send_user_message(int cfd, const char* format, ...);
+int send_user_message(int cfd, const char *format, ...);
 
 int main(void)
 {
@@ -85,8 +94,6 @@ int main(void)
         struct sockaddr_in client_addr;
         socklen_t client_addr_size = sizeof(client_addr);
 
-        printf("Waiting for connection...\n");
-
         int client_fd = accept(
             server_fd,
             (struct sockaddr *)&client_addr,
@@ -101,100 +108,131 @@ int main(void)
             break;
         }
 
-        printf("Client connected.\n");
+        struct client *c = malloc(sizeof *c);
+        struct client_data *data = malloc(sizeof *data); 
+        c->fd = client_fd;
+        c->data = *data;
 
-        struct user_data user;
-        memset(&user, 0, sizeof(user));
-        
-        for (;;)
-        {
-            char buffer[BUFFER_SIZE];
-            size_t len = 0;
-
-            while (len < sizeof(buffer) - 1)
-            {
-                ssize_t n = recv(client_fd, buffer + len, 1, 0);
-
-                if (n == 0)
-                {
-                    printf("Client disconnected.\n");
-                    goto done;
-                }
-
-                if (n == -1)
-                {
-                    perror("recv");
-                    goto done;
-                }
-
-                len++;
-
-                if (len >= 2 &&
-                    buffer[len - 2] == '\r' &&
-                    buffer[len - 1] == '\n')
-                {
-                    break;
-                }
-            }
-
-            buffer[len] = '\0';
-            buffer[strcspn(buffer, "\r\n")] = '\0';
-
-            switch (parse_message_type(buffer))
-            {
-            case USER:
-                strtok(buffer, " ");
-                user.user_name = strtok(NULL, " ");
-                user.user_mode = atoi(strtok(NULL, " "));
-                strtok(NULL, " ");
-                user.display_name = strtok(NULL, " ");
-                
-                send_user_message(client_fd, ":mirc 001 %s :Welcome to mirc", user.nick);
-                break;
-            
-            case NICK:
-                strtok(buffer, " ");
-                user.nick = strtok(NULL, " ");
-                break;
-
-            case PING:
-                strtok(buffer, " ");
-                send_user_message(client_fd, "PONG %s", strtok(NULL, " "));
-                break;
-
-            case CAP:
-                strtok(buffer, " ");
-                if (!strcmp(strtok(NULL, " "), "LS")) 
-                    send_user_message(client_fd, ":mirc CAP * LS :");
-                break;
-            
-            default:
-                printf("Received %zu raw bytes: ", len);
-                fwrite(buffer, 1, len, stdout);
-                putchar('\n');
-                break;
-            }
-        }
-
-    done:
-        close(client_fd);
+        pthread_t t;
+        pthread_create(&t, NULL, client_thread, c);
+        pthread_detach(t);
     }
 
     close(server_fd);
     return EXIT_SUCCESS;
 }
 
-int parse_message_type(char *message) {
+void *client_thread(void *arg)
+{
+    struct client *c = arg;
+
+    for (;;)
+    {
+        char buffer[BUFFER_SIZE];
+        size_t len = 0;
+
+        while (len < sizeof(buffer) - 1)
+        {
+            ssize_t n = recv(c->fd, buffer + len, 1, 0);
+
+            if (n == 0)
+            {
+                printf("Client disconnected.\n");
+                goto done;
+            }
+
+            if (n == -1)
+            {
+                perror("recv");
+                goto done;
+            }
+
+            len++;
+
+            if (len >= 2 &&
+                buffer[len - 2] == '\r' &&
+                buffer[len - 1] == '\n')
+            {
+                break;
+            }
+        }
+
+        buffer[len] = '\0';
+        buffer[strcspn(buffer, "\r\n")] = '\0';
+
+        switch (parse_message_type(buffer))
+        {
+        case USER:
+            strtok(buffer, " ");
+            c->data.user_name = strtok(NULL, " ");
+            c->data.user_mode = atoi(strtok(NULL, " "));
+            strtok(NULL, " ");
+            c->data.display_name = strtok(NULL, " ");
+
+            send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc", c->data.nick);
+            break;
+
+        case NICK:
+            strtok(buffer, " ");
+            c->data.nick = strtok(NULL, " ");
+            break;
+
+        case PING:
+            strtok(buffer, " ");
+            send_user_message(c->fd, "PONG %s", strtok(NULL, " "));
+            break;
+
+        case CAP:
+            strtok(buffer, " ");
+            if (!strcmp(strtok(NULL, " "), "LS"))
+                send_user_message(c->fd, ":mirc CAP * LS :");
+            break;
+
+        case PRIVMSG:
+            strtok(buffer, " ");
+            char *target = strtok(NULL, " ");
+            if (target[0] == "#")
+            {
+                // Channel
+            }
+            else
+            {
+                // User
+            }
+            break;
+
+        default:
+            printf("Received %zu raw bytes: ", len);
+            fwrite(buffer, 1, len, stdout);
+            putchar('\n');
+            break;
+        }
+    }
+
+done:
+    close(c->fd);
+    free(c);
+    return NULL;
+}
+
+int parse_message_type(char *message)
+{
     char tmp[strlen(message) + 1];
 
     strcpy(tmp, message);
 
     char *command = strtok(tmp, " ");
 
-    if (!strcmp(command, "USER")) return USER;
-    if (!strcmp(command, "NICK")) return NICK;
-    if (!strcmp(command, "PING")) return PING;
-    if (!strcmp(command, "CAP")) return CAP;
+    if (!strcmp(command, "USER"))
+        return USER;
+    if (!strcmp(command, "NICK"))
+        return NICK;
+    if (!strcmp(command, "PING"))
+        return PING;
+    if (!strcmp(command, "CAP"))
+        return CAP;
+    if (!strcmp(command, "PRIVMSG"))
+        return PRIVMSG;
 
     return UNKNOWN;
 }
