@@ -11,6 +11,7 @@
 #define PORT 6667
 #define BACKLOG 10
 #define BUFFER_SIZE 512
+#define MAX_CLIENTS 128
 
 enum MessageType
 {
@@ -34,11 +35,18 @@ struct client
 {
     int fd;
     struct client_data data;
+    pthread_mutex_t send_lock;
 };
 
+int add_client(struct client *c);
+void remove_client(struct client *c);
 void *client_thread(void *arg);
+struct client *find_client(const char *nick);
 int parse_message_type(char *message);
 int send_user_message(int cfd, const char *format, ...);
+
+struct client *clients[MAX_CLIENTS];
+pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int main(void)
 {
@@ -108,10 +116,20 @@ int main(void)
             break;
         }
 
-        struct client *c = malloc(sizeof *c);
-        struct client_data *data = malloc(sizeof *data); 
+        struct client *c = calloc(1, sizeof *c);
+        if (c == NULL)
+        {
+            perror("calloc");
+            close(client_fd);
+            continue;
+        }
         c->fd = client_fd;
-        c->data = *data;
+
+        if (add_client(c) != 0) {
+            close(client_fd);
+            free(c);
+            continue;
+        }
 
         pthread_t t;
         pthread_create(&t, NULL, client_thread, c);
@@ -122,24 +140,50 @@ int main(void)
     return EXIT_SUCCESS;
 }
 
+int add_client(struct client *c) 
+{
+    pthread_mutex_lock(&clients_lock);
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i] == NULL) {
+            clients[i] = c;
+            pthread_mutex_unlock(&clients_lock);
+            return 0;
+        }
+    }
+
+    pthread_mutex_unlock(&clients_lock);
+    return -1;
+}
+
+void remove_client(struct client *c)
+{
+    pthread_mutex_lock(&clients_lock);
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i] == c) {
+            clients[i] = NULL;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&clients_lock);
+}
+
 void *client_thread(void *arg)
 {
     struct client *c = arg;
 
     for (;;)
     {
-        char buffer[BUFFER_SIZE];
-        size_t len = 0;
-
-        while (len < sizeof(buffer) - 1)
+        char buf[BUFFER_SIZE];
+        size_t buf_len = 0;
+        while (buf_len < sizeof(buf) - 1)
         {
-            ssize_t n = recv(c->fd, buffer + len, 1, 0);
+            ssize_t n = recv(c->fd, buf + buf_len, 1, 0);
 
             if (n == 0)
-            {
-                printf("Client disconnected.\n");
                 goto done;
-            }
 
             if (n == -1)
             {
@@ -147,23 +191,23 @@ void *client_thread(void *arg)
                 goto done;
             }
 
-            len++;
+            buf_len++;
 
-            if (len >= 2 &&
-                buffer[len - 2] == '\r' &&
-                buffer[len - 1] == '\n')
+            if (buf_len >= 2 &&
+                buf[buf_len - 2] == '\r' &&
+                buf[buf_len - 1] == '\n')
             {
                 break;
             }
         }
 
-        buffer[len] = '\0';
-        buffer[strcspn(buffer, "\r\n")] = '\0';
+        buf[buf_len] = '\0';
+        buf[strcspn(buf, "\r\n")] = '\0';
 
-        switch (parse_message_type(buffer))
+        switch (parse_message_type(buf))
         {
         case USER:
-            strtok(buffer, " ");
+            strtok(buf, " ");
             c->data.user_name = strtok(NULL, " ");
             c->data.user_mode = atoi(strtok(NULL, " "));
             strtok(NULL, " ");
@@ -173,46 +217,74 @@ void *client_thread(void *arg)
             break;
 
         case NICK:
-            strtok(buffer, " ");
+            strtok(buf, " ");
             c->data.nick = strtok(NULL, " ");
             break;
 
         case PING:
-            strtok(buffer, " ");
+            strtok(buf, " ");
             send_user_message(c->fd, "PONG %s", strtok(NULL, " "));
             break;
 
         case CAP:
-            strtok(buffer, " ");
+            strtok(buf, " ");
             if (!strcmp(strtok(NULL, " "), "LS"))
                 send_user_message(c->fd, ":mirc CAP * LS :");
             break;
 
         case PRIVMSG:
-            strtok(buffer, " ");
+            strtok(buf, " ");
             char *target = strtok(NULL, " ");
-            if (target[0] == "#")
+            char *message = strtok(NULL, "");
+            
+            if (message[0] == ':')
+                    message++;
+
+            if (target != NULL && target[0] == '#')
             {
                 // Channel
+                break;
             }
-            else
-            {
-                // User
+            
+            struct client *target_client = find_client(target);
+            if (target_client) {
+                pthread_mutex_lock(&target_client->send_lock);
+                send_user_message(target_client->fd, ":%s PRIVMSG %s :%s", c->data.nick, target, message);
+                pthread_mutex_unlock(&target_client->send_lock);
+            } else {
+                // return error
             }
             break;
 
         default:
-            printf("Received %zu raw bytes: ", len);
-            fwrite(buffer, 1, len, stdout);
+            printf("Received %zu raw bytes: ", buf_len);
+            fwrite(buf, 1, buf_len, stdout);
             putchar('\n');
             break;
         }
     }
 
 done:
+    remove_client(c);
     close(c->fd);
     free(c);
     return NULL;
+}
+
+struct client *find_client(const char *nick)
+{
+    struct client *result = NULL;
+
+    pthread_mutex_lock(&clients_lock);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i] && strcmp(clients[i]->data.nick, nick) == 0) {
+            result = clients[i];
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&clients_lock);
+    return result;
 }
 
 int parse_message_type(char *message)
