@@ -14,7 +14,17 @@
 enum MessageType {
     USER = 1,
     NICK = 2,
+    PING = 3,
+    CAP  = 4,
     UNKNOWN = -1,
+};
+
+struct user_data
+{
+    char* nick;
+    char* user_name;
+    char* display_name;
+    int user_mode;
 };
 
 
@@ -93,6 +103,9 @@ int main(void)
 
         printf("Client connected.\n");
 
+        struct user_data user;
+        memset(&user, 0, sizeof(user));
+        
         for (;;)
         {
             char buffer[BUFFER_SIZE];
@@ -131,14 +144,28 @@ int main(void)
             {
             case USER:
                 strtok(buffer, " ");
-                char* name = strtok(NULL, " ");
-                printf("User nicked as %s\n", name);
-                send_user_message(client_fd, ":mirc 001 %s :Welcome to mirc\r\n", name);
+                user.user_name = strtok(NULL, " ");
+                user.user_mode = atoi(strtok(NULL, " "));
+                strtok(NULL, " ");
+                user.display_name = strtok(NULL, " ");
+                
+                send_user_message(client_fd, ":mirc 001 %s :Welcome to mirc", user.nick);
                 break;
             
             case NICK:
                 strtok(buffer, " ");
-                printf("User logged in as %s\n", strtok(NULL, " "));
+                user.nick = strtok(NULL, " ");
+                break;
+
+            case PING:
+                strtok(buffer, " ");
+                send_user_message(client_fd, "PONG %s", strtok(NULL, " "));
+                break;
+
+            case CAP:
+                strtok(buffer, " ");
+                if (!strcmp(strtok(NULL, " "), "LS")) 
+                    send_user_message(client_fd, ":mirc CAP * LS :");
                 break;
             
             default:
@@ -166,21 +193,27 @@ int parse_message_type(char *message) {
 
     if (!strcmp(command, "USER")) return USER;
     if (!strcmp(command, "NICK")) return NICK;
+    if (!strcmp(command, "PING")) return PING;
+    if (!strcmp(command, "CAP")) return CAP;
 
     return UNKNOWN;
 }
 
-int send_user_message(int cfd, const char* format, ...) {
+int send_user_message(int cfd, const char *format, ...)
+{
     va_list args;
     char buf[BUFFER_SIZE];
 
     va_start(args, format);
-    vsnprintf(buf, BUFFER_SIZE, format, args);
+    int len = vsnprintf(buf, sizeof(buf) - 2, format, args);
     va_end(args);
 
-    ssize_t n = send(cfd, buf, strlen(buf), 0);
-    if (n == -1) printf("Error sending message\n");
+    if (len < 0 || len > (int)sizeof(buf) - 3)
+        return -1;
 
-    va_end(args);
-    return n;
+    buf[len++] = '\r';
+    buf[len++] = '\n';
+    buf[len] = '\0';
+
+    return send(cfd, buf, (size_t)len, 0);
 }
