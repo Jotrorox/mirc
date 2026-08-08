@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdio.h>
@@ -37,12 +39,16 @@ struct client
     int fd;
     struct client_data data;
     pthread_mutex_t send_lock;
+
+    int refs;
+    int disconnected;
 };
 
 int add_client(struct client *c);
 void remove_client(struct client *c);
 void *client_thread(void *arg);
 struct client *find_client(const char *nick);
+void release_client(struct client *c);
 int parse_message_type(char *message);
 int send_user_message(int cfd, const char *format, ...);
 
@@ -132,13 +138,20 @@ int main(void)
         }
 
         if (add_client(c) != 0) {
+            pthread_mutex_destroy(&c->send_lock);
             close(client_fd);
             free(c);
             continue;
         }
 
         pthread_t t;
-        pthread_create(&t, NULL, client_thread, c);
+        if (pthread_create(&t, NULL, client_thread, c) != 0) {
+            remove_client(c);
+            pthread_mutex_destroy(&c->send_lock);
+            close(client_fd);
+            free(c);
+            continue;
+        }
         pthread_detach(t);
     }
 
@@ -179,6 +192,7 @@ void remove_client(struct client *c)
 void *client_thread(void *arg)
 {
     struct client *c = arg;
+    c->disconnected = 0;
 
     for (;;)
     {
@@ -224,7 +238,16 @@ void *client_thread(void *arg)
 
         case NICK:
             strtok(buf, " ");
-            c->data.nick = strtok(NULL, " ");
+            char *new_nick = strtok(NULL, " ");
+            if (new_nick != NULL) {
+                char *nick_copy = strdup(new_nick);
+                if (nick_copy != NULL) {
+                    pthread_mutex_lock(&clients_lock);
+                    free(c->data.nick);
+                    c->data.nick = nick_copy;
+                    pthread_mutex_unlock(&clients_lock);
+                }
+            }
             break;
 
         case PING:
@@ -243,7 +266,7 @@ void *client_thread(void *arg)
             char *target = strtok(NULL, " ");
             char *message = strtok(NULL, "");
             
-            if (message[0] == ':')
+            if (message != NULL && message[0] == ':')
                     message++;
 
             if (target != NULL && target[0] == '#')
@@ -260,6 +283,9 @@ void *client_thread(void *arg)
             } else {
                 // return error
             }
+
+            if (target_client != NULL)
+                release_client(target_client);
             break;
 
         case QUIT:
@@ -275,8 +301,28 @@ void *client_thread(void *arg)
     }
 
 done:
-    remove_client(c);
+    pthread_mutex_lock(&clients_lock);
+    c->disconnected = 1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i] == c) {
+            clients[i] = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&clients_lock);
+
+    for (;;) {
+        pthread_mutex_lock(&clients_lock);
+        int refs = c->refs;
+        pthread_mutex_unlock(&clients_lock);
+        if (refs == 0)
+            break;
+        usleep(1000);
+    }
+
+    pthread_mutex_destroy(&c->send_lock);
     close(c->fd);
+    free(c->data.nick);
     free(c);
     return NULL;
 }
@@ -287,7 +333,10 @@ struct client *find_client(const char *nick)
 
     pthread_mutex_lock(&clients_lock);
     for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i] && strcmp(clients[i]->data.nick, nick) == 0) {
+        if (clients[i] != NULL && clients[i]->data.nick != NULL &&
+            nick != NULL && !clients[i]->disconnected &&
+            strcmp(clients[i]->data.nick, nick) == 0) {
+            clients[i]->refs += 1;
             result = clients[i];
             break;
         }
@@ -295,6 +344,13 @@ struct client *find_client(const char *nick)
 
     pthread_mutex_unlock(&clients_lock);
     return result;
+}
+
+void release_client(struct client *c)
+{
+    pthread_mutex_lock(&clients_lock);
+    c->refs--;
+    pthread_mutex_unlock(&clients_lock);
 }
 
 int parse_message_type(char *message)
