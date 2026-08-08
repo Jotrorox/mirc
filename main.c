@@ -20,6 +20,7 @@ enum MessageType
     PING = 3,
     CAP = 4,
     PRIVMSG = 5,
+    QUIT = 6,
     UNKNOWN = -1,
 };
 
@@ -124,6 +125,11 @@ int main(void)
             continue;
         }
         c->fd = client_fd;
+        if (pthread_mutex_init(&c->send_lock, NULL) != 0) {
+            close(client_fd);
+            free(c);
+            continue;
+        }
 
         if (add_client(c) != 0) {
             close(client_fd);
@@ -256,6 +262,10 @@ void *client_thread(void *arg)
             }
             break;
 
+        case QUIT:
+            goto done;
+            break;
+
         default:
             printf("Received %zu raw bytes: ", buf_len);
             fwrite(buf, 1, buf_len, stdout);
@@ -305,6 +315,8 @@ int parse_message_type(char *message)
         return CAP;
     if (!strcmp(command, "PRIVMSG"))
         return PRIVMSG;
+    if (!strcmp(command, "QUIT"))
+        return QUIT;
 
     return UNKNOWN;
 }
