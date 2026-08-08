@@ -228,10 +228,10 @@ void *client_thread(void *arg)
         {
         case USER:
             strtok(buf, " ");
-            c->data.user_name = strtok(NULL, " ");
-            c->data.user_mode = atoi(strtok(NULL, " "));
+            c->data.user_name = strdup(strtok(NULL, " "));
+            c->data.user_mode = atoi(strdup(strtok(NULL, " ")));
             strtok(NULL, " ");
-            c->data.display_name = strtok(NULL, " ");
+            c->data.display_name = strdup(strtok(NULL, " "));
 
             send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc", c->data.nick);
             break;
