@@ -44,6 +44,8 @@ struct client
 
     int refs;
     int disconnected;
+    int cap_negotiating;
+    int registered;
 };
 
 int add_client(struct client *c);
@@ -53,6 +55,7 @@ struct client *find_client(const char *nick);
 void release_client(struct client *c);
 int parse_message_type(char *message);
 int send_user_message(int cfd, const char *format, ...);
+void try_register_client(struct client *c);
 
 struct client *clients[MAX_CLIENTS];
 pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -231,6 +234,9 @@ void *client_thread(void *arg)
         buf[buf_len] = '\0';
         buf[strcspn(buf, "\r\n")] = '\0';
 
+        if (strncmp(buf, "CAP ", 4) == 0)
+            fprintf(stderr, "IRC client -> server: %s\n", buf);
+
         switch (parse_message_type(buf))
         {
         case USER: {
@@ -276,7 +282,7 @@ void *client_thread(void *arg)
             c->data.display_name = realname_copy;
             c->data.user_mode = (int)parsed_mode;
 
-            send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc", c->data.nick != NULL ? c->data.nick : c->data.user_name);
+            try_register_client(c);
             break;
         }
 
@@ -290,6 +296,7 @@ void *client_thread(void *arg)
                     free(c->data.nick);
                     c->data.nick = nick_copy;
                     pthread_mutex_unlock(&clients_lock);
+                    try_register_client(c);
                 }
             }
             break;
@@ -316,8 +323,13 @@ void *client_thread(void *arg)
             strtok_r(buf, " ", &save);
             char *subcommand = strtok_r(NULL, " ", &save);
 
-            if (subcommand != NULL && strcmp(subcommand, "LS") == 0)
+            if (subcommand != NULL && strcmp(subcommand, "LS") == 0) {
+                c->cap_negotiating = 1;
                 send_user_message(c->fd, ":mirc CAP * LS :");
+            } else if (subcommand != NULL && strcmp(subcommand, "END") == 0) {
+                c->cap_negotiating = 0;
+                try_register_client(c);
+            }
             break;
         }
 
@@ -452,6 +464,20 @@ int parse_message_type(char *message)
     return UNKNOWN;
 }
 
+void try_register_client(struct client *c)
+{
+    if (c->registered || c->cap_negotiating ||
+        c->data.nick == NULL || c->data.user_name == NULL)
+        return;
+
+    c->registered = 1;
+    send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc, %s", c->data.nick, c->data.nick);
+    send_user_message(c->fd, ":mirc 002 %s :Your host is mirc", c->data.nick);
+    send_user_message(c->fd, ":mirc 003 %s :This server was created for mirc", c->data.nick);
+    send_user_message(c->fd, ":mirc 004 %s mirc 0.1 o o", c->data.nick);
+    send_user_message(c->fd, ":mirc 422 %s :MOTD File is missing", c->data.nick);
+}
+
 int send_user_message(int cfd, const char *format, ...)
 {
     va_list args;
@@ -468,5 +494,20 @@ int send_user_message(int cfd, const char *format, ...)
     buf[len++] = '\n';
     buf[len] = '\0';
 
-    return send(cfd, buf, (size_t)len, 0);
+    if (strncmp(buf, ":mirc CAP ", 10) == 0)
+        fprintf(stderr, "IRC server -> client: %.*s\n", len - 2, buf);
+
+    size_t sent = 0;
+    while (sent < (size_t)len) {
+        ssize_t n = send(cfd, buf + sent, (size_t)len - sent, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        return -1;
+    }
+
+    return len;
 }
