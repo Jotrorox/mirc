@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <limits.h>
+#include <signal.h>
 
 #define PORT 6667
 #define BACKLOG 10
@@ -57,6 +59,11 @@ pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int main(void)
 {
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        perror("signal");
+        return EXIT_FAILURE;
+    }
+
     int server_fd;
     struct sockaddr_in server_addr;
 
@@ -203,12 +210,12 @@ void *client_thread(void *arg)
             ssize_t n = recv(c->fd, buf + buf_len, 1, 0);
 
             if (n == 0)
-                goto done;
+                goto client_thread_done;
 
             if (n == -1)
             {
                 perror("recv");
-                goto done;
+                goto client_thread_done;
             }
 
             buf_len++;
@@ -226,17 +233,54 @@ void *client_thread(void *arg)
 
         switch (parse_message_type(buf))
         {
-        case USER:
-            strtok(buf, " ");
-            c->data.user_name = strdup(strtok(NULL, " "));
-            c->data.user_mode = atoi(strdup(strtok(NULL, " ")));
-            strtok(NULL, " ");
-            c->data.display_name = strdup(strtok(NULL, " "));
+        case USER: {
+            char *save = NULL;
 
-            send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc", c->data.nick);
+            char *command = strtok_r(buf, " ", &save);
+            char *username = strtok_r(NULL, " ", &save);
+            char *mode_text = strtok_r(NULL, " ", &save);
+            char *unused = strtok_r(NULL, " ", &save);
+
+            char* realname = save;
+            while (realname != NULL && *realname == ' ') realname++;
+
+            if (command == NULL ||
+                username == NULL ||
+                mode_text == NULL ||
+                unused == NULL ||
+                realname == NULL ||
+                *realname == '\0') {
+                send_user_message(c->fd, ":mirc 461 %s USER :Not enough parameters", c->data.nick != NULL ? c->data.nick : "*");
+                break;
+            }
+
+            if (*realname == ':') realname++;
+
+            char *end = NULL;
+            errno = 0;
+            long parsed_mode = strtol(mode_text, &end, 10);
+
+            if (errno != 0 || end == mode_text || *end != '\0' ||
+                parsed_mode < 0 || parsed_mode > INT_MAX) {
+                // TODO: Send an error or reject the USER
+                break;
+            }
+
+            char *username_copy = strdup(username);
+            char *realname_copy = strdup(realname);
+
+            free(c->data.user_name);
+            free(c->data.display_name);
+
+            c->data.user_name = username_copy;
+            c->data.display_name = realname_copy;
+            c->data.user_mode = (int)parsed_mode;
+
+            send_user_message(c->fd, ":mirc 001 %s :Welcome to mirc", c->data.nick != NULL ? c->data.nick : c->data.user_name);
             break;
+        }
 
-        case NICK:
+        case NICK: {
             strtok(buf, " ");
             char *new_nick = strtok(NULL, " ");
             if (new_nick != NULL) {
@@ -249,27 +293,54 @@ void *client_thread(void *arg)
                 }
             }
             break;
+        }
 
-        case PING:
-            strtok(buf, " ");
-            send_user_message(c->fd, "PONG %s", strtok(NULL, " "));
+        case PING: {
+            char *save = NULL;
+            strtok_r(buf, " ", &save);
+            char *token = strtok_r(NULL, " ", &save);
+
+            if (token == NULL) {
+                send_user_message(c->fd,
+                                ":mirc 409 %s :No origin specified",
+                                c->data.nick != NULL ? c->data.nick : "*");
+                break;
+            }
+
+            send_user_message(c->fd, "PONG %s", token);
             break;
+        }
 
-        case CAP:
-            strtok(buf, " ");
-            if (!strcmp(strtok(NULL, " "), "LS"))
+        case CAP: {
+            char *save = NULL;
+            strtok_r(buf, " ", &save);
+            char *subcommand = strtok_r(NULL, " ", &save);
+
+            if (subcommand != NULL && strcmp(subcommand, "LS") == 0)
                 send_user_message(c->fd, ":mirc CAP * LS :");
             break;
+        }
 
-        case PRIVMSG:
-            strtok(buf, " ");
-            char *target = strtok(NULL, " ");
-            char *message = strtok(NULL, "");
+        case PRIVMSG: {
+            char *save = NULL;
+            strtok_r(buf, " ", &save);
+            char *target = strtok_r(NULL, " ", &save);
+            char *message = save;
+
+            if (target == NULL) {
+                // TODO: return 411 error
+                break;
+            }
+
+            if (message == NULL) {
+                // TODO: return 412 error
+                break;
+            }
             
-            if (message != NULL && message[0] == ':')
-                    message++;
+            if (message[0] == ':')
+                message++;
 
-            if (target != NULL && target[0] == '#')
+            if (target[0] == '#')
             {
                 // Channel
                 break;
@@ -278,7 +349,8 @@ void *client_thread(void *arg)
             struct client *target_client = find_client(target);
             if (target_client) {
                 pthread_mutex_lock(&target_client->send_lock);
-                send_user_message(target_client->fd, ":%s PRIVMSG %s :%s", c->data.nick, target, message);
+                const char *reply_nick = c->data.nick != NULL ? c->data.nick : "*";
+                send_user_message(target_client->fd, ":%s PRIVMSG %s :%s", reply_nick, target, message);
                 pthread_mutex_unlock(&target_client->send_lock);
             } else {
                 // return error
@@ -287,9 +359,10 @@ void *client_thread(void *arg)
             if (target_client != NULL)
                 release_client(target_client);
             break;
+        }
 
         case QUIT:
-            goto done;
+            goto client_thread_done;
             break;
 
         default:
@@ -300,7 +373,7 @@ void *client_thread(void *arg)
         }
     }
 
-done:
+client_thread_done:
     pthread_mutex_lock(&clients_lock);
     c->disconnected = 1;
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -321,8 +394,10 @@ done:
     }
 
     pthread_mutex_destroy(&c->send_lock);
-    close(c->fd);
     free(c->data.nick);
+    free(c->data.user_name);
+    free(c->data.display_name);
+    close(c->fd);
     free(c);
     return NULL;
 }
