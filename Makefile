@@ -10,7 +10,9 @@ debug: mirc
 release: CFLAGS += -O3 -DNDEBUG
 release: mirc
 
+all: mirc
+
 clean:
 	rm -f mirc
 
-.PHONY: clean release debug
+.PHONY: clean release debug all
